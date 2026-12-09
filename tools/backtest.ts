@@ -31,6 +31,9 @@ for (const w of windows(ds)) {
   console.log(
     `${w.name.padEnd(8)} net ${f(r.netPnl).padStart(9)}  ex-top3 ${(Number(r.netPnl) / 1e9 - top3).toFixed(4).padStart(8)}  fills ${String(r.fills).padStart(4)}  coins ${String(r.mints).padStart(3)}  trips ${String(bar).padStart(3)}  wins ${r.trips.filter((t: any) => t.pnl > 0n).length}  dd ${r.maxDrawdown.toFixed(3)}  rej ${JSON.stringify(r.rejectReasons)}`,
   );
-  if (process.argv.includes('--trips') && w.name === 'full24h') for (const t of r.trips) console.log('  ', t.mint, t.open, t.close - t.open, f(t.pnl));
+  const tripsFor = process.argv.find((a) => a.startsWith('--trips'));
+  if (tripsFor !== undefined && w.name === (tripsFor.split('=')[1] ?? 'full24h')) {
+    for (const t of r.trips) console.log('  ', t.mint, t.open, t.close - t.open, f(t.pnl));
+  }
 }
 console.log(`worst 6h slice ${worst.toFixed(4)}`);

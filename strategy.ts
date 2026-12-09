@@ -47,6 +47,14 @@ export interface Params {
   stop: number;
   /** Sell when the curve has made no new high for this many slots. */
   staleSlots: number;
+  /**
+   * Harvest: once the market reserve reaches harvestRq (SOL), sell harvestShare of the position's
+   * tokens, once, and stop adding; the rest rides to completion or the exits. The last stretch
+   * before completion is where the big holders dump (dev window: runs to ~80 SOL that ended at 0),
+   * and the completion odds there no longer pay for the little upside left.
+   */
+  harvestRq: number;
+  harvestShare: number;
   /** Buy slippage (bps); sells always go out at 10000. */
   buySlipBps: number;
   /** Minimum bar: coins wanted, and the block-time pace (seconds per coin) the pacer keeps. */
@@ -67,6 +75,8 @@ export const DEFAULT_PARAMS: Params = {
   trail: 0.55,
   stop: 0.4,
   staleSlots: 600,
+  harvestRq: 70,
+  harvestShare: 0.5,
   buySlipBps: 2000,
   barCoins: 24,
   barPaceSec: 600,
@@ -90,6 +100,7 @@ interface Ride {
   lastBuyRq: bigint;
   cost: bigint;
   probe: boolean;
+  harvested: boolean;
 }
 
 export function createStrategy(p: Params = DEFAULT_PARAMS) {
@@ -158,8 +169,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
     }
 
     const caps = state.hello.caps;
-    const tx = state.txFeeLamports();
-    let free = state.freeCashLamports();
+    const tx = state.txFeeLamports();    let free = state.freeCashLamports();
     let slots = caps.max_open_positions - state.committedPositionCount();
     const orders: OrderInput[] = [];
     const room = () => orders.length < caps.max_orders_per_batch;
@@ -182,7 +192,16 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
         free -= tx;
         continue;
       }
-      if (r.cost >= sol(p.maxCostSol) || t.rq > sol(p.ceilingRq) || t.rq < r.lastBuyRq + sol(p.addStepSol)) continue;
+      if (!r.harvested && p.harvestShare > 0 && t.rq >= sol(p.harvestRq)) {
+        r.harvested = true;
+        const part = p.harvestShare >= 1 ? held.token_amount : (held.token_amount * BigInt(Math.round(p.harvestShare * 10_000))) / 10_000n;
+        if (part > 0n) {
+          orders.push({ side: 'sell', mint, token_amount: part, max_slippage_bps: 10_000 });
+          free -= tx;
+          continue;
+        }
+      }
+      if (r.harvested || r.cost >= sol(p.maxCostSol) || t.rq > sol(p.ceilingRq) || t.rq < r.lastBuyRq + sol(p.addStepSol)) continue;
       let amount = sol(p.addSol);
       const cap = state.maxBuyLamports(mint);
       if (amount > cap) amount = cap;
@@ -204,7 +223,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
       if (amount > cap) amount = cap;
       if (amount < SOL / 100n || free < amount + tx) continue;
       orders.push({ side: 'buy', mint, quote_lamports: amount, max_slippage_bps: p.buySlipBps });
-      rides.set(mint, { entryRq: t.rq, peakRq: t.rq, peakSlot: batch.slot, lastBuyRq: t.rq, cost: 0n, probe: false });
+      rides.set(mint, { entryRq: t.rq, peakRq: t.rq, peakSlot: batch.slot, lastBuyRq: t.rq, cost: 0n, probe: false, harvested: false });
       free -= amount + tx;
       slots -= 1;
     }
@@ -222,7 +241,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
         const t = tapes.get(e.mint)!;
         if (t.complete || state.maxBuyLamports(e.mint) < amount * 2n || free < amount + 2n * tx) continue;
         orders.push({ side: 'buy', mint: e.mint, quote_lamports: amount, max_slippage_bps: 10_000 });
-        rides.set(e.mint, { entryRq: t.rq, peakRq: t.rq, peakSlot: batch.slot, lastBuyRq: t.rq, cost: 0n, probe: true });
+        rides.set(e.mint, { entryRq: t.rq, peakRq: t.rq, peakSlot: batch.slot, lastBuyRq: t.rq, cost: 0n, probe: true, harvested: false });
         break;
       }
     }
