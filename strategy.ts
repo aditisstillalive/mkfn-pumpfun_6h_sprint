@@ -98,6 +98,8 @@ interface Ride {
   peakRq: bigint;
   peakSlot: number;
   lastBuyRq: bigint;
+  /** lastBuyRq before the add in flight, restored if that add is rejected or fails; null when none. */
+  rungBefore: bigint | null;
   cost: bigint;
   probe: boolean;
   harvested: boolean;
@@ -134,8 +136,14 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
     }
   };
 
+  // A single trade that jumps past ceilingRq never opens a ride: the pyramid could not add there.
   const qualifies = (t: CoinTape): boolean =>
-    !t.complete && t.crossAge >= p.minAge && t.crossAge <= p.maxAge && t.crossBuyers >= p.minBuyers && t.rq >= entryLamports;
+    !t.complete &&
+    t.crossAge >= p.minAge &&
+    t.crossAge <= p.maxAge &&
+    t.crossBuyers >= p.minBuyers &&
+    t.rq >= entryLamports &&
+    t.rq <= sol(p.ceilingRq);
 
   const onBatch = (state: BotState, batch: Batch): OrderInput[] => {
     const crossed: string[] = [];
@@ -153,23 +161,31 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
     }
     for (const f of batch.fills) {
       const r = rides.get(f.mint);
-      if (r === undefined || f.status !== 'filled') continue;
+      if (r === undefined) continue;
+      if (f.side === 'buy' && r.rungBefore !== null) {
+        // An add that never landed gives its rung back; a filled one keeps the new rung.
+        if (f.status !== 'filled') r.lastBuyRq = r.rungBefore;
+        r.rungBefore = null;
+      }
+      if (f.status !== 'filled') continue;
       if (f.side === 'buy') r.cost += BigInt(f.quote_lamports);
-      else if (r.cost >= SOL / 100n) barCoins.add(f.mint);
     }
     // A ride ends once it holds no tokens and nothing is in flight: sold, completed, written off, or
-    // its first buy never filled.
+    // its first buy never filled. Only a full close is a round trip for the minimum bar (a partial
+    // harvest sell is not), so the bar counts the coin here.
     const inFlight = new Set<string>();
     for (const o of state.pending.values()) inFlight.add(o.order.mint);
     for (const mint of [...rides.keys()]) {
       if (!state.positions.has(mint) && !inFlight.has(mint)) {
+        if (rides.get(mint)!.cost >= SOL / 100n) barCoins.add(mint);
         rides.delete(mint);
         done.add(mint);
       }
     }
 
     const caps = state.hello.caps;
-    const tx = state.txFeeLamports();    let free = state.freeCashLamports();
+    const tx = state.txFeeLamports();
+    let free = state.freeCashLamports();
     let slots = caps.max_open_positions - state.committedPositionCount();
     const orders: OrderInput[] = [];
     const room = () => orders.length < caps.max_orders_per_batch;
@@ -178,12 +194,14 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
     for (const [mint, r] of rides) {
       if (!room()) break;
       const t = tapes.get(mint);
-      const held = state.positions.get(mint);
-      if (t === undefined || t.complete || inFlight.has(mint) || held === undefined) continue;
+      if (t === undefined || t.complete) continue;
+      // The peak follows the tape even while an order is in flight; only the decisions wait for it.
       if (t.rq > r.peakRq) {
         r.peakRq = t.rq;
         r.peakSlot = batch.slot;
       }
+      const held = state.positions.get(mint);
+      if (inFlight.has(mint) || held === undefined) continue;
       const trailHit = Number(t.rq) < Number(r.peakRq) * (1 - p.trail);
       const stopHit = Number(t.rq) < Number(r.entryRq) * (1 - p.stop);
       const stale = batch.slot - r.peakSlot > p.staleSlots;
@@ -209,6 +227,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
       if (amount < SOL / 100n || free < amount + tx) continue;
       orders.push({ side: 'buy', mint, quote_lamports: amount, max_slippage_bps: p.buySlipBps });
       free -= amount + tx;
+      r.rungBefore = r.lastBuyRq;
       r.lastBuyRq = t.rq;
     }
 
@@ -223,7 +242,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
       if (amount > cap) amount = cap;
       if (amount < SOL / 100n || free < amount + tx) continue;
       orders.push({ side: 'buy', mint, quote_lamports: amount, max_slippage_bps: p.buySlipBps });
-      rides.set(mint, { entryRq: t.rq, peakRq: t.rq, peakSlot: batch.slot, lastBuyRq: t.rq, cost: 0n, probe: false, harvested: false });
+      rides.set(mint, { entryRq: t.rq, peakRq: t.rq, peakSlot: batch.slot, lastBuyRq: t.rq, rungBefore: null, cost: 0n, probe: false, harvested: false });
       free -= amount + tx;
       slots -= 1;
     }
@@ -239,9 +258,12 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
         if (e.event !== 'TradeEvent' || !e.is_buy) continue;
         if (rides.has(e.mint) || done.has(e.mint) || inFlight.has(e.mint)) continue;
         const t = tapes.get(e.mint)!;
-        if (t.complete || state.maxBuyLamports(e.mint) < amount * 2n || free < amount + 2n * tx) continue;
+        // Only coins seen created 5+ slots ago, on curves whose cap is at least twice the probe. (A 5x
+        // floor was tried in review: it moved the probes onto other coins and cost slice 4 1.7 SOL.)
+        if (t.complete || t.created === null || e.slot - t.created < 5) continue;
+        if (state.maxBuyLamports(e.mint) < amount * 2n || free < amount + 2n * tx) continue;
         orders.push({ side: 'buy', mint: e.mint, quote_lamports: amount, max_slippage_bps: 10_000 });
-        rides.set(e.mint, { entryRq: t.rq, peakRq: t.rq, peakSlot: batch.slot, lastBuyRq: t.rq, cost: 0n, probe: true, harvested: false });
+        rides.set(e.mint, { entryRq: t.rq, peakRq: t.rq, peakSlot: batch.slot, lastBuyRq: t.rq, rungBefore: null, cost: 0n, probe: true, harvested: false });
         break;
       }
     }
