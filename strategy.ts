@@ -102,14 +102,20 @@ interface Ride {
   rungBefore: bigint | null;
   cost: bigint;
   probe: boolean;
+  /** The reserve has reached harvestRq since entry: adds stop for good. */
+  pastHarvest: boolean;
+  /** A harvest sell is in flight / has filled. */
+  harvestPending: boolean;
   harvested: boolean;
 }
 
 export function createStrategy(p: Params = DEFAULT_PARAMS) {
   const tapes = new Map<string, CoinTape>();
   const rides = new Map<string, Ride>();
-  /** Coins already ridden or probed once: never entered again. */
+  /** Coins already ridden: never entered again. */
   const done = new Set<string>();
+  /** Coins already probed by the pacer: never probed again, but still free to qualify at the GATE. */
+  const probed = new Set<string>();
   /** Coins whose position closed after a buy of at least 0.01 SOL: the minimum bar's count. */
   const barCoins = new Set<string>();
   const entryLamports = sol(p.entryRq);
@@ -167,6 +173,10 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
         if (f.status !== 'filled') r.lastBuyRq = r.rungBefore;
         r.rungBefore = null;
       }
+      if (f.side === 'sell' && r.harvestPending) {
+        if (f.status === 'filled') r.harvested = true;
+        r.harvestPending = false;
+      }
       if (f.status !== 'filled') continue;
       if (f.side === 'buy') r.cost += BigInt(f.quote_lamports);
     }
@@ -177,9 +187,10 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
     for (const o of state.pending.values()) inFlight.add(o.order.mint);
     for (const mint of [...rides.keys()]) {
       if (!state.positions.has(mint) && !inFlight.has(mint)) {
-        if (rides.get(mint)!.cost >= SOL / 100n) barCoins.add(mint);
+        const r = rides.get(mint)!;
+        if (r.cost >= SOL / 100n) barCoins.add(mint);
         rides.delete(mint);
-        done.add(mint);
+        (r.probe ? probed : done).add(mint);
       }
     }
 
@@ -210,16 +221,20 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
         free -= tx;
         continue;
       }
-      if (!r.harvested && p.harvestShare > 0 && t.rq >= sol(p.harvestRq)) {
-        r.harvested = true;
+      if (t.rq >= sol(p.harvestRq)) r.pastHarvest = true;
+      if (r.pastHarvest && !r.harvested && !r.harvestPending && p.harvestShare > 0) {
+        // Marked harvested only once the sell fills; a rejected or failed harvest is sent again.
         const part = p.harvestShare >= 1 ? held.token_amount : (held.token_amount * BigInt(Math.round(p.harvestShare * 10_000))) / 10_000n;
         if (part > 0n) {
           orders.push({ side: 'sell', mint, token_amount: part, max_slippage_bps: 10_000 });
+          r.harvestPending = true;
           free -= tx;
           continue;
         }
+        r.harvested = true;
       }
-      if (r.harvested || r.cost >= sol(p.maxCostSol) || t.rq > sol(p.ceilingRq) || t.rq < r.lastBuyRq + sol(p.addStepSol)) continue;
+      // No adds once the reserve has reached harvestRq, whether or not the harvest has filled.
+      if (r.pastHarvest || r.cost >= sol(p.maxCostSol) || t.rq > sol(p.ceilingRq) || t.rq < r.lastBuyRq + sol(p.addStepSol)) continue;
       let amount = sol(p.addSol);
       const cap = state.maxBuyLamports(mint);
       if (amount > cap) amount = cap;
@@ -242,7 +257,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
       if (amount > cap) amount = cap;
       if (amount < SOL / 100n || free < amount + tx) continue;
       orders.push({ side: 'buy', mint, quote_lamports: amount, max_slippage_bps: p.buySlipBps });
-      rides.set(mint, { entryRq: t.rq, peakRq: t.rq, peakSlot: batch.slot, lastBuyRq: t.rq, rungBefore: null, cost: 0n, probe: false, harvested: false });
+      rides.set(mint, { entryRq: t.rq, peakRq: t.rq, peakSlot: batch.slot, lastBuyRq: t.rq, rungBefore: null, cost: 0n, probe: false, pastHarvest: false, harvestPending: false, harvested: false });
       free -= amount + tx;
       slots -= 1;
     }
@@ -256,14 +271,15 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
       const amount = (SOL * 105n) / 10_000n;
       for (const e of batch.events) {
         if (e.event !== 'TradeEvent' || !e.is_buy) continue;
-        if (rides.has(e.mint) || done.has(e.mint) || inFlight.has(e.mint)) continue;
+        if (rides.has(e.mint) || done.has(e.mint) || probed.has(e.mint) || inFlight.has(e.mint)) continue;
         const t = tapes.get(e.mint)!;
         // Only coins seen created 5+ slots ago, on curves whose cap is at least twice the probe. (A 5x
-        // floor was tried in review: it moved the probes onto other coins and cost slice 4 1.7 SOL.)
+        // floor was tried in review: once probes stopped blacklisting coins from the GATE it was
+        // neutral to slightly worse on dev and every 6h slice, so 2x stays.)
         if (t.complete || t.created === null || e.slot - t.created < 5) continue;
         if (state.maxBuyLamports(e.mint) < amount * 2n || free < amount + 2n * tx) continue;
         orders.push({ side: 'buy', mint: e.mint, quote_lamports: amount, max_slippage_bps: 10_000 });
-        rides.set(e.mint, { entryRq: t.rq, peakRq: t.rq, peakSlot: batch.slot, lastBuyRq: t.rq, rungBefore: null, cost: 0n, probe: true, harvested: false });
+        rides.set(e.mint, { entryRq: t.rq, peakRq: t.rq, peakSlot: batch.slot, lastBuyRq: t.rq, rungBefore: null, cost: 0n, probe: true, pastHarvest: false, harvestPending: false, harvested: false });
         break;
       }
     }
